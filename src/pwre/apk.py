@@ -5,15 +5,16 @@
 加固特征、原生库与资产清单、以及能对上的第三方 SDK。
 """
 
+import os
 import zipfile
 import zlib
 from collections import Counter
 from pathlib import Path
 
-from . import axml
+from . import arsc, axml, engines
 from .detect import entropy
 from .errors import ReError
-from .out import human_size
+from .out import emit, human_size, warn
 
 FRAMEWORKS = [
     ("Flutter", ("libflutter.so", "libapp.so", "assets/flutter_assets/")),
@@ -66,11 +67,41 @@ SDK_HINTS = [
 
 # 只扫这些样本，避免把 30MB 的 so 全读进内存
 SCAN_LIMIT = 4 << 20
+MAX_ARSC = 256 << 20  # resources.arsc 正常只有几 MB；超过这个数不整读
 
 
 def _read_sample(zf: zipfile.ZipFile, name: str, limit: int = SCAN_LIMIT) -> bytes:
     with zf.open(name) as fh:
         return fh.read(limit)
+
+
+def load_table(zf: zipfile.ZipFile) -> dict:
+    """读 resources.arsc 并解析；没有这个条目返回空表（不算错误）。"""
+    try:
+        info = zf.getinfo("resources.arsc")
+    except KeyError:
+        return {}
+    if info.file_size > MAX_ARSC:
+        raise ReError(f"resources.arsc 太大（{human_size(info.file_size)}），不整读",
+                      hint="资源表正常只有几 MB；用 apktool 处理这个包")
+    try:
+        with zf.open(info) as fh:
+            data = fh.read(MAX_ARSC + 1)
+    except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as exc:
+        raise ReError(f"resources.arsc 读不出来：{exc}")
+    if len(data) > MAX_ARSC:
+        raise ReError("resources.arsc 解压后超过上限，不整读")
+    return arsc.parse(data)
+
+
+def app_label(zf, manifest: dict, table: dict) -> str | None:
+    """应用名：字符串就用；资源 id 就查 arsc；查不到回落 0x%08x，不返回裸数字。"""
+    label = manifest.get("app_label")
+    if isinstance(label, str):
+        return label or None
+    if not isinstance(label, int):
+        return None
+    return arsc.resolve(label, table) or f"0x{label:08x}"
 
 
 def _framework(names: set[str]) -> tuple[str, str]:
@@ -105,7 +136,10 @@ def analyze(path: Path) -> dict:
     try:
         zf = zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError) as exc:
-        raise ReError(f"{path.name} 读不了（{exc}）", hint="包可能截断或损坏；换个来源重下")
+        raise ReError(
+            f"{path.name} 读不了（{exc}）",
+            hint="包可能截断或损坏；文件可能下载不完整（PK 头但无 EOCD），对比字节数；换个来源重下",
+        )
     with zf:
         infos = [info for info in zf.infolist() if not info.is_dir()]
         names = {info.filename for info in infos}
@@ -118,6 +152,15 @@ def analyze(path: Path) -> dict:
         except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as exc:
             raise ReError(f"AndroidManifest.xml 读不出来：{exc}", hint="压缩数据损坏，可能是被改坏的包")
         manifest = axml.manifest_summary(axml.parse(raw))
+
+        table: dict = {}
+        try:
+            table = load_table(zf)
+        except ReError as exc:
+            warn(f"resources.arsc 解析失败，应用名降级：{exc.message}")
+        if table.get("warnings"):
+            warn(f"resources.arsc：跳过 {len(table['warnings'])} 个复杂资源（bag/map）")
+        manifest["app_label"] = app_label(zf, manifest, table) or ""
 
         dex = sorted(
             ((name, sizes[name]) for name in names if name.startswith("classes") and name.endswith(".dex")),
@@ -217,3 +260,61 @@ def report(path: Path) -> tuple[list[str], dict]:
     for blob in data["blobs"][:3]:
         lines.append(f"可疑资产 {blob['name']}  {human_size(blob['size'])}  熵 {blob['entropy']}（高熵：加密或压缩）")
     return lines, data
+
+
+# ------------------------------------------------------------ 反编译（jadx / apktool）
+
+
+def _java_env(java: str) -> dict:
+    """把 engines 找到的 JDK 同时塞进 JAVA_HOME/PATH：jadx.bat 只认 PATH 上的 java。"""
+    binary = Path(java).resolve()
+    env = os.environ.copy()
+    env["JAVA_HOME"] = str(binary.parent.parent)
+    env["PATH"] = str(binary.parent) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _run_tool(args, cmd: list, tool: str, out_dir: Path, env=None) -> int:
+    result = engines.run(cmd, timeout=1800, env=env)
+    if result.returncode != 0:
+        for line in (result.stderr or result.stdout or "").strip().splitlines()[-8:]:
+            warn(line)
+        raise ReError(f"{tool} 退出码 {result.returncode}",
+                      hint=f"看上面原始输出；{out_dir} 可能不完整，先删掉再重跑")
+    files = [item for item in out_dir.rglob("*") if item.is_file()] if out_dir.is_dir() else []
+    if not files:
+        raise ReError(f"{tool} 没有产出文件（{out_dir}）", hint="看上面原始输出；确认样本没被加固或少 dex")
+    emit(args, [f"输出     {out_dir}（{len(files)} 个文件）"],
+         {"apk": str(args.path), "out": str(out_dir), "tool": tool, "files": len(files)})
+    return 0
+
+
+def cmd_apk_java(args) -> int:
+    tool = engines.jadx_path()
+    if not tool:
+        raise ReError("缺少引擎 jadx：dex → Java 源码", code=3,
+                      hint=f"把 jadx 解压到 {engines.tools_dir() / 'jadx'}（要 bin/jadx.bat），装好后重跑")
+    java = engines.require("java")
+    version = engines.java_version(java)
+    if version and version < 11:
+        raise ReError(f"jadx 需要 Java 11+，当前 java 是 {version}", code=3,
+                      hint="运行 `re setup --java` 装引擎自带 JDK，或把 JAVA_HOME/PATH 指向 JDK 11+")
+    out_dir = Path(args.out) if getattr(args, "out", None) else Path.cwd() / f"{Path(args.path).stem}.java"
+    cmd = [tool, "-d", str(out_dir)]
+    if getattr(args, "no_res", False):
+        cmd.append("--no-res")
+    cmd.append(str(args.path))
+    return _run_tool(args, cmd, "jadx", out_dir, env=_java_env(java))
+
+
+def cmd_apk_smali(args) -> int:
+    jar = engines.apktool_path()
+    if not jar:
+        raise ReError("缺少引擎 apktool：APK → smali + 资源", code=3,
+                      hint=f"把 apktool.jar 放到 {engines.tools_dir() / 'apktool' / 'apktool.jar'}，装好后重跑")
+    java = engines.require("java")
+    out_dir = Path(args.out) if getattr(args, "out", None) else Path.cwd() / f"{Path(args.path).stem}.smali"
+    base = [java, "-jar", str(jar)] if str(jar).lower().endswith(".jar") else [str(jar)]
+    cmd = base + ["d", "-f", "-o", str(out_dir), str(args.path)]
+    return _run_tool(args, cmd, "apktool", out_dir)
+
