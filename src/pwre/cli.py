@@ -193,8 +193,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="目标目录非空也照剥")
     p.set_defaults(func=cmd_unpack)
 
-    p = sub.add_parser("apk", help="APK 结构：包名、版本、框架、壳、原生库、SDK 线索")
+    p = sub.add_parser("apk", help="APK 结构：包名、版本、框架、壳、原生库、SDK 线索；可反编译")
     p.add_argument("path")
+    p.add_argument("--java", action="store_true", help="用 jadx 反编译成 Java 源码")
+    p.add_argument("--smali", action="store_true", help="用 apktool 反编译成 smali + 资源")
+    p.add_argument("-o", "--out", default=None, help="--java/--smali 输出目录")
+    p.add_argument("--no-res", action="store_true", help="--java 时不反编译资源")
     p.set_defaults(func=cmd_apk)
 
     p = sub.add_parser("patch", help="打补丁：按计划改字节、加节、装 5 字节跳板")
@@ -706,11 +710,24 @@ def cmd_unpack(args):
 def cmd_apk(args):
     path = Path(args.path)
     info = sniff(path)
+    if info.kind == "zip-broken":
+        raise ReError(
+            f"{path.name} 的 zip 中央目录损坏",
+            hint="文件可能下载不完整（PK 头但无 EOCD）；对比字节数；换个来源重下",
+        )
     if info.kind != "apk":
         raise ReError(
             f"{path.name} 不是 APK（识别为 {info.label}）",
             hint="APK 长这样：顶层有 AndroidManifest.xml 的 zip；jar 用 re unpack",
         )
+    if args.java and args.smali:
+        raise ReError("--java 与 --smali 只能选一个", hint="要源码用 --java，要 smali/资源用 --smali", code=2)
+    if args.no_res and not args.java:
+        raise ReError("--no-res 只配合 --java 用", code=2)
+    if args.java:
+        return apk.cmd_apk_java(args)
+    if args.smali:
+        return apk.cmd_apk_smali(args)
     lines, payload = apk.report(path)
     emit(args, lines, payload)
     return 0
