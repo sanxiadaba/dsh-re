@@ -6,6 +6,7 @@ import importlib
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__, apk, armvec, chip, decompile, diff, disasm, engines, firmware, fwmap, gate, mem, native, patch, proto, repack, scan, serialport, unpack
@@ -24,6 +25,7 @@ def main(argv=None):
         while "--json" in argv:
             argv.remove("--json")
         argv.insert(0, "--json")
+    argv = _pull_case(argv)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -34,25 +36,58 @@ def main(argv=None):
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
+    started, code = time.perf_counter(), 1
     try:
-        return args.func(args)
+        result = args.func(args)
+        code = 0 if result is None else int(result)
     except ReError as exc:
+        code = exc.code
         print(f"re: {exc.message}", file=sys.stderr)
         if exc.hint:
             print(f"    {exc.hint}", file=sys.stderr)
-        return exc.code
     except KeyboardInterrupt:
-        return 130
+        code = 130
     except (PermissionError, FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        code = 1
         print(f"re: 文件操作失败：{exc}", file=sys.stderr)
         print("    目标可能不存在、是目录，或没有写权限", file=sys.stderr)
-        return 1
     except Exception as exc:
+        code = 3
         if os.environ.get("RE_DEBUG"):
             raise
         print(f"re: 内部错误 {type(exc).__name__}: {exc}", file=sys.stderr)
         print("    RE_DEBUG=1 可看堆栈；请把命令和文件一起报上来", file=sys.stderr)
-        return 3
+    finally:
+        _record_case(args, argv, code, (time.perf_counter() - started) * 1000)
+    return code
+
+
+def _pull_case(argv: list[str]) -> list[str]:
+    """`--case DIR` 提到最前，`re id x --case DIR` 也认（与 --json 同规矩）。"""
+    kept, value, index = [], None, 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--case" and index + 1 < len(argv):
+            value, index = argv[index + 1], index + 2
+        elif item.startswith("--case="):
+            value, index = item.split("=", 1)[1], index + 1
+        else:
+            kept.append(item)
+            index += 1
+    return ["--case", value, *kept] if value is not None else kept
+
+
+def _record_case(args, argv: list[str], code: int, duration_ms: float) -> None:
+    """`--case` 存在就写进命令时间线；记不上只提醒，不改退出码。"""
+    target = getattr(args, "case", None)
+    if not target:
+        return
+    kept = argv[2:] if argv[:1] == ["--case"] else list(argv)  # 时间线不重复写 --case
+    try:
+        from . import case as case_mod
+        case_mod.record(case_mod.load(Path(target)), kept, code, int(duration_ms))
+    except Exception as exc:
+        warn(f"证据没记上：{exc}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,6 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"re {__version__}")
     parser.add_argument("--json", action="store_true", help="输出完整 JSON（默认是给人读的紧凑文本）")
+    parser.add_argument("--case", metavar="DIR", default=None,
+                        help="把本次命令记进 case 目录（re case init 建）")
     sub = parser.add_subparsers(dest="cmd", metavar="<命令>")
 
     p = sub.add_parser("id", help="识别文件：格式、架构、编译器、哈希、关键字符串")
@@ -98,7 +135,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vectors", action="store_true", help="列出全部中断向量")
     p.set_defaults(func=cmd_fw)
 
-    p = sub.add_parser("doctor", help="体检：依赖、引擎、版本")
+    p = sub.add_parser("doctor", help="体检：依赖、引擎、版本；--domain apk 查 APK 端到端")
+    p.add_argument("--domain", choices=("all", "apk"), default="all",
+                   help="检查范围：all（默认，引擎+入口）/ apk（设备+frida+抓包+jadx/apktool）")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("pe", help="PE 结构：节、导入、导出、资源、签名")
@@ -1002,7 +1041,46 @@ def _entry_checks() -> tuple[list[str], dict]:
     return lines, payload
 
 
+def _apk_items() -> list[dict]:
+    """apk 域体检：复用设备层探测，补 frida/mitmproxy 版本；build-tools 只影响 repack --sign，标可选。"""
+    from importlib import metadata
+    from . import device, dyn
+
+    items = [dict(item) for item in device._doctor_items()]
+    for item in items:
+        item["required"] = item["item"] not in ("build-tools", "sdkmanager", "avdmanager")
+        if item["ok"] and item["item"] in ("frida", "mitmproxy"):
+            try:
+                if item["item"] == "frida":
+                    host, server = dyn.ensure_frida()
+                    item["path"] = f"{host}（server {server}）"
+                else:
+                    item["path"] = f"mitmproxy {metadata.version('mitmproxy')}"
+            except (ReError, metadata.PackageNotFoundError) as exc:
+                item.update(ok=False, path=None, hint=getattr(exc, "hint", None) or str(exc))
+    return items
+
+def _doctor_apk(args) -> int:
+    items = _apk_items()
+    lines = ["APK 域（设备 + 插桩 + 抓包 + 静态反编译）"]
+    for item in items:
+        mark = "OK  " if item["ok"] else ("可选" if not item.get("required") else "缺  ")
+        lines.append(f"  {mark} {item['item']:<12} {item.get('path') or '—'}")
+        if item.get("hint") and not item["ok"]:
+            lines.append(f"       修法：{item['hint']}")
+    missing = [item["item"] for item in items if not item["ok"] and item.get("required")]
+    optional = [item["item"] for item in items if not item["ok"] and not item.get("required")]
+    note = f"（可选缺：{', '.join(optional)}）" if optional else ""
+    lines.append(f"APK 域不可用，缺：{', '.join(missing)}" if missing
+                 else f"APK 域可用：AVD/装包/frida/抓包/jadx/apktool 都在{note}")
+    emit(args, lines, {"domain": "apk", "items": items, "ok": not missing,
+                       "missing": missing, "optional_missing": optional})
+    return 1 if missing else 0
+
+
 def cmd_doctor(args):
+    if getattr(args, "domain", "all") == "apk":
+        return _doctor_apk(args)
     lines = [f"re {__version__}  python {sys.version.split()[0]}  {sys.executable}"]
     lines.append("引擎")
     payload = {"version": __version__, "python": sys.version.split()[0], "engines": []}

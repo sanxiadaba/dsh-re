@@ -1,7 +1,7 @@
 # dsh-re 底稿（baseline）
 
 > 唯一项目理解来源。工人只读：本文件 + 自己的任务书 + 本簇文件。
-> 版本：`main` @ `8643985`，2026-11-28。基线测试：`121 passed, 13 subtests`（pytest 9.2.0）。
+> 版本：`main` @ `6f3b5bc`，2026-11-28（R-01..R-04 已合入）。基线测试：`191 passed, 3 skipped, 19 subtests`（pytest 9.2.0；`test_gates` 骨架门失效 2 处、`RE_E2E` 未开 1 处）。
 
 ## 1. 是什么
 
@@ -10,7 +10,7 @@
 ## 2. 入口
 
 - Windows 真正入口：`.venv\Scripts\re.exe`（console script，`pip install -e .` 生成）。
-- `re.cmd` 是转发脚本，**当前是 LF 行尾**（540 字节、CR=0）→ cmd.exe 解析碎，`cmd /c re.cmd --version` exit 2。这是 P0。
+- `re.cmd` 已修：129 字节、CR=LF（CRLF），`cmd /c re.cmd --version` 正常。入口自检见 `re doctor` 的「入口」段。
 - `re` 不在 PATH。
 - 无 venv / worktree 环境：`$env:PYTHONPATH='src'; & <主仓>\.venv\Scripts\python.exe -m pwre ...`。
 
@@ -35,8 +35,10 @@
 | `serialport.py` | 串口列端口/监听/环回/收发（8N1 写死） |
 | `chip.py` | J-Link SWD（Windows-only） |
 | `mem.py` | Windows 进程/模块/内存读 |
-| `apk.py` | APK 结构、框架、加固、SDK 线索（不解析 DEX/arsc） |
+| `apk.py` | APK 结构、框架、加固、SDK 线索；`--java`（jadx）/`--smali`（apktool）；`arsc.py` 解资源表 |
 | `axml.py` | Android 二进制 XML 解析 |
+| `device.py` / `dyn.py` / `netcap.py` | AVD 与 adb（`re dev`）、frida 16.7.19 插桩（`re dyn`）、mitmproxy 抓包（`re net`） |
+| `case.py` | 证据链：样本哈希、命令时间线、findings、report.md（`re case`） |
 | `repack.py` | APK 重写/对齐/重签/校验 |
 | `patch.py` | PE/ELF 补丁计划（x86/x64） |
 | `unpack.py` | zip/tar/gz/xz/bz2/zst/asar/cab/msi/7z/rar/PyInstaller/UPX |
@@ -55,10 +57,12 @@
 8. **路径安全**：unpack/repack 防路径逃逸；2 GiB 炸弹上限。
 9. **外部进程**：统一走 `engines.run()`（超时 + 杀进程树），不要裸 `subprocess.run`。
 10. **平台**：Windows 一等公民；`mem`/`chip`/CAB/MSI/build-tools 是 Windows-only，别在别的平台假装支持。
+11. **证据只记路径与哈希**：case 目录不复制样本；report 不写凭证/流量正文；正文字段只放结论与证据。
 
 ## 5. 约定
 
-- CLI：argparse；子命令在 `cli.py`；`--json` 由 `main()` 前置重排。
+- CLI：argparse；子命令在 `cli.py`；`--json` 由 `main()` 前置重排（`--case` 同样前后都认）。
+- 证据：`re case init <样本> [--dir ROOT]` 建 `cases/<stem>-<sha256[:8]>`；`re --case <目录> <命令>` 记命令时间线（异常也记 exit_code）；`re case report` 出 report.md。`doctor --domain apk` 查 sdk/adb/emulator/镜像/AVD/accel/frida/mitmproxy/jadx/apktool/build-tools。
 - 输出：`out.py` 的 `emit_text/emit_json/warn`；`--json` 统一走一个函数（本轮加 `schema: 1`）。
 - 引擎：`engines.require(name)` / `rizin_path()` / `jadx_path()` / `apktool_path()`；缺就 `ReError(code=3)` 并给安装命令。
 - 测试：`tests/` 用 pytest；样本现场构造，不放二进制；全量 `python -m pytest -q`。
@@ -69,14 +73,19 @@
 
 ```
 # 全量（主仓根目录）
-& .venv\Scripts\python.exe -m pytest -q          # 期望 121+ passed
+& .venv\Scripts\python.exe -m pytest -q          # 期望 191+ passed（RE_E2E 未开时 3 skipped）
 # worktree（无 .venv）
 $env:PYTHONPATH='src'; & C:\software\svn\z_code\Git\dsh-re\.venv\Scripts\python.exe -m pytest -q
 
 # 入口（主仓）
-cmd /c re.cmd --version                          # 当前 exit 2；R-00 后必须 0
+cmd /c re.cmd --version                          # R-00 后必须 0
 # 体检
 & .venv\Scripts\python.exe -m pwre doctor
+& .venv\Scripts\python.exe -m pwre doctor --domain apk   # APK 端到端链路
+& .venv\Scripts\python.exe -m pwre case init <样本> --dir .dsh-work/cases
+& .venv\Scripts\python.exe -m pwre --case .dsh-work/cases/<目录> id <样本>
+& .venv\Scripts\python.exe -m pwre case report --dir .dsh-work/cases/<目录>
+$env:RE_E2E='1'; & .venv\Scripts\python.exe -m pytest -q tests/acceptance/test_apk_e2e.py
 # 门（R-00 后必须 exit 2）
 & .venv\Scripts\python.exe -m pwre hex LICENSE --base 0x08000000
 & .venv\Scripts\python.exe -m pwre proto LICENSE
@@ -93,7 +102,9 @@ cmd /c re.cmd --version                          # 当前 exit 2；R-00 后必�
 - `unpack` 的 msiexec `/a` 会执行安装器自定义动作（P14），本轮不动。
 - 大文件：`path.read_bytes()` 整读（P11）；本轮只修 `id`/`apk` 的头读。
 - 本机 `java` 是 JRE 8；Ghidra 必须用 `engines` 里的 JDK 25。
-- 本机 AVD 全是 arm64 镜像 + GPU off + 1.5G + 临时 data（不可用）；`x86probe` 的 `image.sysdir` 还指向 arm64。
+- AVD `re-api35`：API35 `google_apis` x86_64 + WHPX + `-gpu host` + 4G，快照 `base` 已存；`dev status` 已 booted 就别再 start（验收测试自己判断）。
+- frida 钉 `16.7.19`（frida-tools 13.7.1）：17 把 Java bridge 拆成 npm 包；server 在 `%LOCALAPPDATA%\dsh-re\tools\frida-server\16.7.19\`。
+- build-tools：`C:\Android\Sdk\build-tools\34.0.0` 里有 apksigner，但 `engines.buildtools_path()` 只认 `%LOCALAPPDATA%\dsh-re\engines\buildtools` 或 `ANDROID_HOME`/`ANDROID_SDK_ROOT`；`doctor --domain apk` 把它列为可选（只影响 `repack --sign`）。
 
 ## 8. 红线区（改动需谨慎）
 
@@ -111,5 +122,4 @@ cmd /c re.cmd --version                          # 当前 exit 2；R-00 后必�
 
 ## 10. 近期变更
 
-- `8643985` test(patch): rel8 放宽与 verified_boundary 逃生门回归。
-- 本轮开工：基线 pytest 121 passed；worktree 旧记录已 prune。
+- R-01..R-04 合入：`device`/`dyn`/`netcap`/`arsc` + `apk --java/--smali`；R-05：`case.py` 证据链（init/record/finding/report/list）+ 全局 `--case`；`doctor --domain apk`；`frida_scripts/*.js` 进 package-data；`tests/acceptance/test_apk_e2e.py`（RE_E2E 门控）。全量基线 `191 passed, 3 skipped`（`test_gates` 骨架门失效 2 处、`RE_E2E` 未开 1 处），验收测试另跑。

@@ -24,4 +24,4 @@ re = "pwre.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pwre = ["ghidra_scripts/*.java"]
+pwre = ["ghidra_scripts/*.java", "frida_scripts/*.js"]
