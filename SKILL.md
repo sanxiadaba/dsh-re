@@ -46,6 +46,21 @@ re setup --ghidra    # 反编译（自动带 JDK）
 | 一堆报文 / 内存 / 进程 | `re proto`（离线分帧看字段）、`re mem`（进程/模块/内存 dump，Windows） |
 | 真硬件 | `re chip --info` 探测、`--compare` 比对、`--dump` 读回、`--flash --yes` 烧写；`re serial --loopback` 验串口接线 |
 
+### APK 动态链（无真机）
+
+```
+re dev create re-api35 --api 35 --abi x86_64   # 首次
+re dev start re-api35
+re dev root re-api35
+re apk 文件 --java -o out/java
+re dyn spawn re-api35 包名 --script ssl_unpinning.js --stay 10
+re net capture start --port 18080
+re dev proxy re-api35 10.0.2.2:18080
+re net flows
+```
+
+frida 16.7.19 与 server 必须同版本；不认全局代理的 app 需要透明重定向（下一轮）。详见 `references/commands.md`。
+
 3. **给结论**：每条都要能落到地址、偏移或文件条目上。拿不准就写"推断"，别编。
 
 ## 命令表
@@ -66,6 +81,7 @@ re setup --ghidra    # 反编译（自动带 JDK）
 | `re diff A B` | 两版差在哪 |
 | `re unpack 文件 [-o 目录]` | 剥包：zip/apk/jar/asar/tar/gz/xz/zst/cab/msi/pyinstaller、**UPX 壳的 PE** |
 | `re apk 文件` | APK 结构：包名/版本/权限/框架(Flutter/RN/Unity)/加固特征/原生库/SDK 线索 |
+| `re apk 文件 --java/--smali` | jadx 反编译 / apktool 解包 |
 | `re patch --plan p.json [--dry-run]` | 按计划改字节、加节、装 5 字节跳板；写完自检并逐条回报改了哪里 |
 | `re repack in.apk -o out.apk --sign …` | 重打包：替换条目、4 字节对齐、重签（v1/v2/v3）、校验；`--gen-key` 现场生成密钥 |
 | `re gate 文件 [--probe URL]` | 判定"客户端可改 / 疑似服务端权威 / 证据不足"，给信号与下一步 |
@@ -74,6 +90,10 @@ re setup --ghidra    # 反编译（自动带 JDK）
 | `re mem` | 列进程、列模块、按地址 dump（Windows） |
 | `re proto` | 把抓包按帧切分，指出恒定位与变化位 |
 | `re doctor` / `re setup` | 体检与装引擎 |
+| `re dev …` | AVD 生命周期：create/start/stop/status/snapshot/root/install/proxy/ca/doctor |
+| `re dyn …` | frida：scripts/ps/spawn/attach/rpc |
+| `re net …` | mitmproxy：capture start/stop/status、flows/show/export |
+| `re case …` | 证据目录：init/report/list；任何命令可加 `--case` |
 
 ## 输出约定
 

@@ -7,6 +7,7 @@
 | 参数 | 说明 |
 |---|---|
 | `--json` | 输出完整 JSON（默认是给人读的紧凑文本） |
+| `--case DIR` | 把命令、耗时、退出码记进证据目录（`re case init` 建的） |
 | `--version` | 版本 |
 
 退出码：`0` 成功；`1` 有结果但有问题（校验错、缺引擎、比对不一致等，原因已写进输出）；`2` 参数不对；`3` 工具内部错误。
@@ -146,7 +147,12 @@ NSIS/Inno 这类自解压 PE 不在支持内：装 7-Zip 后用 `7z x`。
 
 ```
 re apk 文件
+re apk 文件 --java  [-o 目录] [--no-res]   # jadx 反编译
+re apk 文件 --smali [-o 目录]              # apktool 解包
 ```
+
+`--java` 调 jadx、`--smali` 调 apktool（从 `%LOCALAPPDATA%\dsh-re\tools` 找，缺了给安装提示）。
+应用名优先用 `resources.arsc` 解析真实字符串，解析不了才回落 `0x…` 资源 ID。
 
 不用 apktool 也能回答第一眼要看的：包名/版本/minSdk/targetSdk、应用名、权限、组件数量、
 **框架**（Flutter / React Native / Unity / Cocos / Xamarin / Cordova / Capacitor）、
@@ -215,6 +221,7 @@ re setup --rizin --ghidra     # 可以一次给多个；--all = java + rizin + g
 引擎装到 `%LOCALAPPDATA%\dsh-re\engines`（可用 `DSH_RE_DATA` 改），可选工具装到 `...\tools`（upx / apktool / jadx），
 都不进仓库、不进 PATH。
 `doctor` 会核对 JDK 版本与 Ghidra 要求（`application.java.min`），版本不够也计入"缺"。
+`re doctor --domain apk` 只查 APK 链：SDK/adb/emulator/API35 x86_64 镜像/AVD/accel/frida/mitmproxy/jadx/apktool/build-tools。
 `setup` 的下载支持断点续传与重试，慢网/断流会保留 `.part` 下次接着下。
 
 ## re patch
@@ -280,3 +287,72 @@ re gate 文件 [--probe https://…] [--timeout 8] [--json]
   重算 disp32；`loop/jrcxz` 没有宽编码，直接拒绝。
 - **已知限制**：超过 8MB 的二进制只用 `aa`（函数覆盖少，拒绝率会升高）；ELF 不支持 detour；
   不更新 CheckSum / Authenticode（改过签名必然失效）。
+
+## re dev
+
+```
+re dev list
+re dev create NAME [--api 35] [--abi x86_64] [--tag google_apis] [--ram 4096] [--force]
+re dev start NAME [--wait 180] [--headless]
+re dev stop NAME
+re dev status NAME
+re dev snapshot save|load NAME TAG
+re dev root NAME
+re dev install NAME APK
+re dev proxy NAME HOST:PORT | --off
+re dev ca NAME PEM
+re dev doctor
+```
+
+AVD 生命周期。默认镜像 `system-images;android-35;google_apis;x86_64`；建 AVD 时把
+`hw.ramSize=4096`、`hw.gpu.enabled=yes`、`hw.gpu.mode=host`、`disk.dataPartition.size=8G` 写进 `config.ini`。
+`start` 等到 `sys.boot_completed=1`；`snapshot save` 之后冷启动约 28s、快照启动约 3s。
+`root` 走 `adb root`（google_apis 是 userdebug）。`proxy` 设 `settings global http_proxy`，`--off` 清掉。
+`ca` 是尽力而为：把 PEM 推到 `/data/local/tmp` 并打印手工步骤；系统 CA 需要 `-writable-system` 启动。
+`doctor` 检查 SDK/adb/emulator/镜像/AVD/`emulator -accel-check`/frida/mitmproxy/jadx/apktool/build-tools。
+
+## re dyn
+
+```
+re dyn scripts
+re dyn ps NAME
+re dyn spawn NAME PKG --script SCRIPT [--arg k=v] [--stay 0]
+re dyn attach NAME PID|PKG --script SCRIPT [--stay 0]
+re dyn rpc NAME PKG --script SCRIPT --method M [--args JSON]
+```
+
+frida 插桩。脚本在 `src/pwre/frida_scripts/`：`ssl_unpinning.js`、`root_bypass.js`、`emulator_bypass.js`、
+`trace_methods.js`、`rpc_template.js`。
+**版本约束**：host 与 frida-server 必须完全一致，当前 pin 在 **frida 16.7.19 / frida-tools 13.7.1**。
+frida 17 把 Java/ObjC bridge 拆成 npm 包，plain `.js` 里 `Java` 未定义，所以 `ensure_frida` 检测到 ≥17 直接拒绝（code=3），不会静默失效。
+server 放 `%LOCALAPPDATA%\dsh-re\tools\frida-server\<版本>\frida-server-<版本>-android-<abi>`；`deploy` 负责 root、push、chmod、后台启动、`forward 27042`。
+
+## re net
+
+```
+re net capture start [--port 8080] [--out DIR]
+re net capture stop  [--out DIR]
+re net capture status [--out DIR]
+re net flows [--out DIR]
+re net show ID [--out DIR] [--body-limit 8192]
+re net export ID --format har|json [--out DIR]
+```
+
+mitmproxy 抓包。`start` 起 `mitmdump -p PORT -w flows.mitm`，并生成 flush 插件（Windows 上 mitmdump
+的文件缓冲不 flush，`flows` 会一直是 0 B）；`stop` 在 Windows 用 `taskkill /T /F`。
+**`--out` 要一致**：status/flows/show 查的是 `--out` 目录里的状态与 flow 文件，换目录就查不到。
+设备侧用 `re dev proxy NAME 10.0.2.2:PORT`（模拟器）设全局代理；不认全局代理的 app 需要下一轮的透明重定向。
+CA 在 `<out>/.mitm/mitmproxy-ca-cert.pem`；`re dev ca` 是手工兜底，frida `ssl_unpinning.js` 可直接让 app 接受 mitmproxy 证书。
+
+## re case
+
+```
+re case init SAMPLE [--dir DIR]
+re case report [--dir DIR]
+re case list [--dir DIR]
+```
+
+证据目录：`cases/<stem>-<sha256[:8]>/`，只记样本路径与哈希，**不复制样本**；`meta.json`、`findings.json`、
+`log/commands.jsonl`、`artifacts/`。
+`init` 只建目录与 meta，`report` 才渲染 `report.md`（样本信息/工具版本/命令时间线/findings/未闭环）。
+任何命令加 `--case DIR` 会把命令、耗时、退出码追加进 `log/commands.jsonl`（失败命令的退出码也记）。
