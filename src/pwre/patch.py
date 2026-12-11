@@ -1117,6 +1117,85 @@ def _apply_elf(target: Path, raw: bytes, ops: list, dry_run: bool) -> dict:
     return result
 
 
+def _int_of(value) -> int:
+    """报告里的字段可能是 int，也可能是 {"rva":..} / {"va":..} 这样的字典。"""
+    if isinstance(value, dict):
+        for key in ("va", "rva", "offset", "value"):
+            if isinstance(value.get(key), int):
+                return value[key]
+        return 0
+    return int(value)
+
+
+def _stub_bytes(report: dict) -> bytes:
+    stub = report.get("stub")
+    if isinstance(stub, dict):
+        raw = stub.get("bytes")
+        return bytes.fromhex(raw) if isinstance(raw, str) else bytes(raw or b"")
+    return bytes(stub or b"")
+
+
+def _after_va(report: dict) -> int:
+    entry = report.get("entry")
+    if isinstance(entry, dict):
+        return int(entry.get("after_va") or entry.get("after_rva") or 0)
+    return int(entry or 0)
+
+
+def _jump_va(report: dict) -> int:
+    jump = report.get("jump")
+    if isinstance(jump, dict):
+        return int(jump.get("target_va") or 0)
+    return 0
+
+
+def _apply_inject_ops(raw: bytes, inject_ops: list) -> tuple[bytes, list, list]:
+    """先把"导入注入"类操作跑在原始字节上，再交给 _Image 继续处理其余操作。
+
+    这类操作只追加节、改入口点，**不移动已有字节**，所以计划里其它 op 的
+    offset 语义不受影响。
+    """
+    from . import peinject
+
+    memo: dict = {}
+    changes, warnings = [], []
+    for index, op in enumerate(inject_ops):
+        where = f"ops[{index}]"
+        kind = op.get("kind")
+        if kind == "add_import":
+            dll, func = op.get("dll"), op.get("func")
+            if not dll or not func:
+                raise ReError(f"{where} 缺 dll / func", hint='形如 {"kind":"add_import","dll":"Gate.dll","func":"GateEntry"}')
+            raw, report = peinject.add_import(raw, dll, func, op.get("section", ".licgate"))
+            memo["iat_va"] = report["iat_va"]
+            memo["dll"] = dll
+            changes.append(_change(
+                "add_import", f"{dll}!{func}",
+                int(report["import_directory"].get("rva", 0)) if isinstance(report["import_directory"], dict) else int(report["import_directory"]), b"", b"",
+                note=f"IAT VA {report['iat_va']:#x}；新节 {report['section']['name'] if isinstance(report.get('section'), dict) else op.get('section', '.licgate')}",
+                **{"iat_va": report["iat_va"], "iat_rva": report["iat_rva"]},
+            ))
+            warnings.extend(report.get("warnings") or [])
+        elif kind == "entry_stub":
+            iat_va = op.get("iat_va", memo.get("iat_va"))
+            if isinstance(iat_va, str):
+                iat_va = int(iat_va, 0)
+            if not iat_va:
+                raise ReError(f"{where} 没有 iat_va", hint="前面先放一条 add_import，或在 op 里显式给 iat_va（VA）")
+            raw, report = peinject.install_entry_stub(raw, int(iat_va), op.get("oep"),
+                                                      bool(op.get("extra_align", True)), op.get("section"))
+            changes.append(_change(
+                "entry_stub", "入口桩",
+                int(report["stub"].get("file_offset", 0)) if isinstance(report["stub"], dict) else 0,
+                b"", _stub_bytes(report), 
+                note=f"EP {_after_va(report):#x} -> jmp {_jump_va(report):#x}；{report.get('va_assertion', '')}",
+                **{"entry": _after_va(report), "iat_va": report["iat_va"]},
+            ))
+        else:
+            raise ReError(f"{where} 的 kind 不认识：{kind!r}")
+    return raw, changes, warnings
+
+
 def apply_plan(plan: dict, dry_run: bool = False) -> dict:
     """执行一份补丁计划。
 
@@ -1127,11 +1206,22 @@ def apply_plan(plan: dict, dry_run: bool = False) -> dict:
     """
     target, ops = _plan_parts(plan)
     raw = _read_target(target)
+    size_before = len(raw)
     if raw[:4] == b"\x7fELF":
         return _apply_elf(target, raw, ops, dry_run)
+    inject_kinds = ("add_import", "entry_stub")
+    inject_ops = [op for op in ops if isinstance(op, dict) and op.get("kind") in inject_kinds]
+    rest_ops = [op for op in ops if not (isinstance(op, dict) and op.get("kind") in inject_kinds)]
+    inject_changes, inject_warnings = [], []
+    if inject_ops:
+        raw, inject_changes, inject_warnings = _apply_inject_ops(raw, inject_ops)
+        ops = rest_ops
+
     image = _Image(raw)
     image.source_path = target
     state = _State(image)
+    state.changes.extend(inject_changes)
+    state.warnings.extend(inject_warnings)
     for index, op in enumerate(ops):
         where = f"ops[{index}]"
         if not isinstance(op, dict):
@@ -1149,14 +1239,14 @@ def apply_plan(plan: dict, dry_run: bool = False) -> dict:
         else:
             raise ReError(
                 f"{where} 的 kind 不认识：{kind!r}",
-                hint="只支持 patch / add_section / detour 三种",
+                hint="支持 patch / add_section / detour / add_import / entry_stub",
             )
 
     result = {
         "ok": True,
         "file": str(target),
         "dry_run": bool(dry_run),
-        "size_before": len(raw),
+        "size_before": size_before,
         "size_after": len(image.data),
         "changes": state.changes,
         "sections": state.sections,

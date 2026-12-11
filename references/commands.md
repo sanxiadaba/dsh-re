@@ -356,3 +356,107 @@ re case list [--dir DIR]
 `log/commands.jsonl`、`artifacts/`。
 `init` 只建目录与 meta，`report` 才渲染 `report.md`（样本信息/工具版本/命令时间线/findings/未闭环）。
 任何命令加 `--case DIR` 会把命令、耗时、退出码追加进 `log/commands.jsonl`（失败命令的退出码也记）。
+
+
+## re res（PE 资源）
+
+```
+re res 文件
+re res 文件 --extract RCDATA [--name 2] [--lang 1033] [--out x.bin]
+re res 文件 --carve
+```
+
+资源树手工解析，不依赖 pefile；每项给 `type/type_name/name/lang/rva/offset/size/entropy/head`。
+`resource_overview` 会算"最大一项占文件比例"，超过一半就报警——这条信号专门对付
+"exe 只有一个 30 MB 的 RCDATA、真正的程序在里面"这类打包。
+`--carve` 扫全文件找内嵌 PE（MZ + 合法 e_lfanew），给 offset/size/machine。
+抽取不给 `--out` 时只报大小与前 16 字节，避免把 30 MB 打到终端。
+
+## re lv（LabVIEW 产物）
+
+```
+re lv 文件.llb                 # 容器 + 块表 + 条目表
+re lv 文件.llb --extract 目录   # 解出整棵 VI 树
+re lv 文件.vi                  # 单 VI：块表 + VICD 摘要
+re lv 文件.vi --code --out x.bin
+re lv RealTest.exe            # PE 里自动找 RSRC 资源当容器
+```
+
+只做实证过的自研最小集：
+
+* RSRC 容器：头部 32 字节全大端，`info_offset` 指向第二份头 + BlockInfoList + BlockHeader；
+  block/section 计数都是 `count+1`。
+* LLB 的 `LVzp`：ZIP + LabVIEW 的 XOR 流（`key=0xEDB88320`，`plain=(key^c)&0xff`，
+  `key=plain^rol32(key,1)`）。纯 Python 约 1 MB/s，32 MB 容器要十几二十秒，超出 8 MB 会先提示。
+* VICD（LV13/i386）：段内是 `u32 明文长度 + zlib`；解压后 44 字节头，`code=raw[44:pTabOffset]`，
+  之后是补丁表，尾部 `"CODE"` + 24 字节 footer。符号表可能不存在（这批 VI 全都没有）。
+* 不重建块图/前面板；要改 VI 内容走 pylabview 那条外部路线。
+
+`--code` 出来的是裸 x86，反汇编要显式给架构：
+`re dis x.bin --base 0 --arch x86 --bits 32 -n 40`（代码起点通常是文件头里 initProcOffset）。
+
+## re blob（未知 blob 分诊）
+
+```
+re blob 文件 [--chunks 16]
+```
+
+一次给：熵剖面（整体/分段/结论 text-like|compressed|encrypted|mixed）、
+分组探测（4/8/16/32，报重复率最高且显著的那个块长，并给成立的对齐偏移）、
+magic 命中（zip/gzip/zlib/xz/bz2/zstd/lz4/ELF/MZ/PDF/SQLite/PNG/U-Boot/ARM 向量）、
+全偏移解压命中（0..4096，输出上限 4 MB）、以及中文结论 + 下一步。
+只做客观测量，不猜算法、不试密钥。
+
+## re inject（给 PE 注入 DLL）
+
+```
+re inject 文件 --dll Gate.dll --func GateEntry
+re inject 文件 --dll Gate.dll --func GateEntry --out 新文件
+re inject 文件 --dll Gate.dll --func GateEntry --smoke 3
+```
+
+做两件事：把 `dll!func` 追加成导入描述符（原描述符整表复制后追加，再补终止符），
+把 `AddressOfEntryPoint` 指向 13 字节跳板 `pushad; call [iat]; popad; jmp OEP`
+（PE32+ 用 41 字节等价形式）。打完立刻 `verify`：节/目录/入口/导入链逐项查，
+**自检不过不落盘**。
+
+两条血泪约束写死在实现里：
+
+* 跳板里的 IAT 地址是 **VA**（`ImageBase+RVA`）。传 RVA 会直接报错，不会"猜一下"——
+  按 RVA 寻址的后果是进程一启动就 `0xC0000005`，faulting address 不在任何模块里。
+* 落盘字节必须真的够 `PointerToRawData + SizeOfRawData`，否则装载器只给一句
+  "不是有效的 Win32 应用程序"，看不出差在哪。
+
+`--smoke 秒` 才真跑；判定只看 NTSTATUS（≥0xC0000000 才算崩溃），快速正常退出不算崩溃。
+`--out` 省略时原地改，先留一份 `.orig`。
+
+## re patch 的注入 op
+
+计划里可以直接写两步（顺序固定，先注入后其它）：
+
+```json
+{"file": "a.exe", "ops": [
+  {"kind": "add_import", "dll": "Gate.dll", "func": "GateEntry", "section": ".licgate"},
+  {"kind": "entry_stub"},
+  {"kind": "patch", "offset": "0x1234", "bytes": "90"}
+]}
+```
+
+这两类 op 只追加节、改入口点，**不移动已有字节**，所以计划里其它 `offset` 语义不变。
+`entry_stub` 不给 `iat_va` 时用上一条 `add_import` 报告里的值（VA）。
+
+## re win（运行时窗口）
+
+```
+re win                      # 可见窗口
+re win --all                # 连隐藏窗
+re win --pid 1234
+re win --watch 5            # 采 5 秒，只输出变化事件（出现/消失/标题变/显示隐藏/卡死）
+re win --state --pid 1234   # 响应性、线程数、窗口数、挂死
+```
+
+窗口层**不在 re 里重写**：全部走 `desk.exe` 的 JSON 契约（`windows/watch/state`），
+找不到 desk 直接报错（硬依赖，不降级）。这条边界是刻意的：desk 负责窗口/UI，
+re 负责二进制与进程内证据，两边都不重复造轮子。
+**读窗口时只用非阻塞调用**——`SetWindowPos/ShowWindow/BringWindowToTop` 这类同步 API
+在目标挂死时会把调用线程一起卡死，这是排查"点了 X 但进程不退、任务栏留幽灵"时踩出来的。

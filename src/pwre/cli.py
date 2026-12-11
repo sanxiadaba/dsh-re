@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, apk, armvec, chip, decompile, diff, disasm, engines, firmware, fwmap, gate, mem, native, patch, proto, repack, scan, serialport, unpack
+from . import __version__, apk, armvec, blob, chip, decompile, diff, disasm, engines, firmware, fwmap, gate, mem, native, patch, peres, proto, repack, scan, serialport, unpack
 from .detect import FileInfo, entropy, packer_name, packed_reasons, sniff
 from .errors import ReError
 from .out import emit, human_size, warn
@@ -204,6 +204,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="目标文件已存在也覆盖")
     p.set_defaults(func=cmd_mem)
 
+    p = sub.add_parser("res", help="PE 资源：列出、抽取、找藏在资源里的 PE")
+    p.add_argument("path")
+    p.add_argument("--extract", metavar="TYPE", default=None,
+                   help="按类型抽取（RCDATA/ICON/10 这类，整型或名字都行）")
+    p.add_argument("--name", default=None, help="配合 --extract：资源名或 id")
+    p.add_argument("--lang", type=_number, default=None, help="配合 --extract：语言 id")
+    p.add_argument("--out", default=None, help="写到文件（默认 stdout 只报大小）")
+    p.add_argument("--carve", action="store_true", help="额外扫描文件里嵌的 PE")
+    p.set_defaults(func=cmd_res)
+
+    p = sub.add_parser("blob", help="未知 blob：熵、分组、magic、解压命中与下一步")
+    p.add_argument("path")
+    p.add_argument("--chunks", type=int, default=16, help="熵剖面分几段（默认 16）")
+    p.add_argument("--json-only", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_blob)
+
     p = sub.add_parser("proto", help="报文：按帧切分，找恒定位与变化位")
     p.add_argument("path")
     p.add_argument("--frame", type=int, default=None, help="帧长（字节）")
@@ -244,6 +260,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", required=True, help="补丁计划 JSON（file + ops）")
     p.add_argument("--dry-run", action="store_true", help="只演算，不写文件")
     p.set_defaults(func=cmd_patch)
+
+    p = sub.add_parser("inject", help="给 PE 注入一个 DLL：加导入描述符 + 入口桩，并自检")
+    p.add_argument("path", help="目标 PE（PE32/PE32+ 都行）")
+    p.add_argument("--dll", required=True, help="要加载的 DLL 名（和 exe 放同目录，例如 Gate.dll）")
+    p.add_argument("--func", dest="export", required=True, help="DLL 里的导出函数名（DllMain 先跑；入口还会被调用一次）")
+    p.add_argument("--out", default=None, help="写到新文件（默认原地改，先备份 .orig）")
+    p.add_argument("--dry-run", action="store_true", help="只算不写")
+    p.add_argument("--smoke", type=float, default=None, metavar="秒",
+                   help="打完真跑这么久，看退出码/崩溃/是否还活着（默认不跑）")
+    p.set_defaults(func=cmd_inject)
 
     p = sub.add_parser("repack", help="重打包 APK：替换文件、对齐、重签、校验")
     p.add_argument("src")
@@ -305,13 +331,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_optional(sub, "dyn", "frida 插桩")
     _add_optional(sub, "net", "抓包与 flow")
     _add_optional(sub, "case", "证据目录与报告")
+    _add_optional(sub, "win", "运行时窗口与卡死判定（走 desk）")
+    _add_optional(sub, "lv", "LabVIEW 产物：RSRC / LLB / VICD")
 
     return parser
 
 
 # 子命令名 ≠ 模块名：R-01 是 device.py、R-03 是 netcap.py。
 # 不映射的话 `re dev`/`re net` 永远找不到模块，合入后也只会落到 stub。
-_OPTIONAL_MODULES = {"dev": "device", "dyn": "dyn", "net": "netcap", "case": "case"}
+_OPTIONAL_MODULES = {"dev": "device", "dyn": "dyn", "net": "netcap", "case": "case", "win": "wincli", "lv": "lvcli"}
 
 
 def _add_optional(subparsers, name, help_text):
@@ -1006,6 +1034,160 @@ def cmd_fw(args):
     return 0 if not image.errors else 1
 
 
+
+
+# ------------------------------------------------------------- inject
+
+
+def cmd_inject(args):
+    from . import peinject
+
+    path = Path(args.path)
+    data = path.read_bytes()
+    patched, report = peinject.inject(data, args.dll, args.export)
+    check = peinject.verify(patched)
+    lines = [
+        f"目标     {path}  {human_size(len(data))} -> {human_size(len(patched))}",
+        f"导入     {args.dll}!{args.export}  IAT VA {report['iat_va']:#x}"
+        f"（ImageBase {report['image_base']:#x} + RVA {report['iat_rva']:#x}）",
+        f"入口     {report.get('entry_va') or report.get('entry_rva') or 0:#x}"
+        f"（原入口 {report.get('original_entry_va') or 0:#x}），自检 {'通过' if check['ok'] else '有问题'}",
+    ]
+    # DLL 得能被加载器找到：目标目录、System32、SysWOW64，三处都没有就提前说
+    dll_name = args.dll
+    search = [path.parent / dll_name, Path(r"C:\Windows\System32") / dll_name,
+              Path(r"C:\Windows\SysWOW64") / dll_name]
+    if not any(candidate.is_file() for candidate in search):
+        lines.append(f"注意     目标旁边没有 {dll_name}：运行时会加载失败，先把 DLL 放到目标同目录")
+    warnings = report.get("warnings") or (report.get("add_import") or {}).get("warnings") or []
+    for warning in warnings:
+        lines.append(f"注意     {warning}")
+    if not check["ok"]:
+        for problem in check["problems"][:5]:
+            lines.append(f"问题     {problem}")
+        raise ReError("注入后自检不过，没有落盘", hint="把上面问题一起报上来；原文件未改动", code=1)
+
+    if args.dry_run:
+        lines.append("（--dry-run，没有写文件）")
+        emit(args, lines, {"ok": True, "dry_run": True, "report": report, "verify": check})
+        return 0
+
+    out = Path(args.out) if args.out else path
+    if not args.out:
+        backup = path.with_suffix(path.suffix + ".orig")
+        if not backup.exists():
+            backup.write_bytes(data)
+            lines.append(f"备份     {backup}")
+    tmp = out.with_suffix(out.suffix + ".new")
+    tmp.write_bytes(patched)
+    os.replace(tmp, out)
+    lines.append(f"写入     {out}")
+
+    if args.smoke:
+        smoke = peinject.smoke_run(out, seconds=args.smoke)
+        code_value = smoke.get("exit_code")
+        # 只看 NTSTATUS 那段：0xC0000000 以上才是真崩溃；快速正常退出不算
+        hard_crash = isinstance(code_value, int) and (code_value & 0xFFFFFFFF) >= 0xC0000000
+        if smoke.get("killed"):
+            verdict = f"{args.smoke:g}s 内没退出（已结束）"
+        elif smoke.get("exited") and not hard_crash:
+            verdict = "正常退出"
+        elif hard_crash:
+            verdict = "崩溃"
+        else:
+            verdict = "状态未知"
+        lines.append(f"冒烟     {args.smoke:g}s：{verdict}" +
+                     (f"，exit={code_value:#x}" if isinstance(code_value, int) else ""))
+        if hard_crash:
+            lines.append("         典型原因是导入没解析/入口错了；先 re pe 看导入，再核 iat_va")
+    emit(args, lines, {"ok": True, "path": str(out), "report": report, "verify": check,
+                       "smoke": locals().get("smoke")})
+    return 0
+
+
+# ------------------------------------------------------------- res / blob
+
+
+def cmd_res(args):
+    path = Path(args.path)
+    data = path.read_bytes()
+    if args.extract:
+        payload = peres.extract_resource(data, args.extract, args.name, args.lang)
+        head = payload[:16].hex(" ")
+        if args.out:
+            out = Path(args.out)
+            out.write_bytes(payload)
+            lines = [f"抽取     {args.extract}"
+                     + (f" / {args.name}" if args.name else "")
+                     + f"  {len(payload):,} 字节 -> {out}"]
+            emit(args, lines, {"path": str(out), "size": len(payload), "head": head})
+        else:
+            lines = [f"抽取     {args.extract}"
+                     + (f" / {args.name}" if args.name else "")
+                     + f"  {len(payload):,} 字节",
+                     f"头 16    {head}",
+                     "提示     加 --out 文件 落盘"]
+            emit(args, lines, {"size": len(payload), "head": head})
+        return 0
+
+    rows = peres.list_resources(data)
+    overview = peres.resource_overview(data)
+    lines = [f"资源     {len(rows)} 项 / {overview['total_bytes']:,} 字节"]
+    threshold = overview.get("largest_threshold") or 0
+    for row in rows[:40]:
+        name = "-" if row.get("name") is None else str(row["name"])
+        lang = "-" if row.get("lang") is None else str(row["lang"])
+        entropy = row.get("entropy")
+        entropy_text = f"{entropy:.2f}" if isinstance(entropy, (int, float)) else "-"
+        note = "  ← 占文件大半" if threshold and row.get("size", 0) >= threshold else ""
+        label = row.get("type_name") or row.get("type", "?")
+        lines.append(f"  {label:<12} {name:<10} lang {lang:<5} "
+                     f"{human_size(row.get('size', 0)):>9}  熵 {entropy_text}{note}")
+    if len(rows) > 40:
+        lines.append(f"  … 只列前 40 项（共 {len(rows)}）")
+    for warning in overview.get("warnings", []):
+        lines.append(f"注意     {warning}")
+    if args.carve:
+        carved = peres.carve_embedded_pe(data)
+        lines.append(f"内嵌 PE  {len(carved)} 个")
+        for item in carved[:10]:
+            lines.append(f"  0x{item['offset']:08x}  {item['size']:,} 字节  machine 0x{item.get('machine', 0):04x}")
+    emit(args, lines, {"count": len(rows), "overview": overview,
+                       "resources": rows, "carved": peres.carve_embedded_pe(data) if args.carve else []})
+    return 0
+
+
+def cmd_blob(args):
+    path = Path(args.path)
+    data = path.read_bytes()
+    result = blob.triage(data, path=path)
+    profile = result["entropy"]
+    probe = result["block_cipher"]
+    lines = [
+        f"文件     {path}  {human_size(len(data))}",
+        f"熵       {profile['overall']:.2f}  {profile.get('verdict', '')}",
+    ]
+    if probe.get("block_size"):
+        lines.append(f"分组     疑似 {probe['block_size']} 字节定长分组"
+                     f"（重复 {probe['repeated_blocks']}/{probe['total_blocks']}"
+                     f" = {probe['ratio']:.1%}）")
+    else:
+        lines.append("分组     没有明显的定长分组特征")
+    magic = result.get("magic") or []
+    if magic:
+        lines.append("魔数     " + "，".join(f"{m['name']}@{m['offset']:#x}" for m in magic[:4]))
+    hit = result.get("decompress")
+    if hit:
+        lines.append(f"解压     {hit['format']} @ {hit['offset']:#x} -> {hit['out_size']:,} 字节")
+    else:
+        lines.append("解压     常见格式全偏移都没命中")
+    lines.append(f"结论     {result['verdict']}")
+    for step in result.get("next_steps", [])[:5]:
+        lines.append(f"下一步   {step}")
+    emit(args, lines, result)
+    return 0
+
+
 # ------------------------------------------------------------- doctor
 
 
@@ -1078,6 +1260,34 @@ def _doctor_apk(args) -> int:
     return 1 if missing else 0
 
 
+def _desk_check() -> tuple[list[str], dict]:
+    """窗口层是硬依赖：desk.exe 不在就没法看运行时，这里要说清楚而不是悄悄跳过。"""
+    from . import deskproc
+
+    lines, payload = [], {}
+    try:
+        exe = deskproc.desk_path()
+    except ReError as exc:
+        lines.append(f"  缺   desk     {exc.message}")
+        first = (exc.hint or "").splitlines()[0]
+        if first:
+            lines.append(f"       修法：{first}")
+        payload["desk"] = {"ok": False, "error": exc.message}
+        return lines, payload
+    ok, detail = True, ""
+    try:
+        data = deskproc.state()
+        procs = data.get("processes") or []
+        detail = f"进程 {data.get('count', len(procs))} 个"
+    except ReError as exc:
+        ok, detail = False, exc.message
+    lines.append(f"  {'OK  ' if ok else '旧  '} desk     {exe}" + (f"  {detail}" if detail else ""))
+    if not ok:
+        lines.append("       修法：重新构建 dsh-desktop（build.cmd）；窗口命令需要 windows/watch/state")
+    payload["desk"] = {"ok": ok, "path": str(exe), "detail": detail}
+    return lines, payload
+
+
 def cmd_doctor(args):
     if getattr(args, "domain", "all") == "apk":
         return _doctor_apk(args)
@@ -1100,6 +1310,10 @@ def cmd_doctor(args):
     entry_lines, entry_payload = _entry_checks()
     lines.extend(entry_lines)
     payload["entry"] = entry_payload
+    lines.append("窗口层")
+    desk_lines, desk_payload = _desk_check()
+    lines.extend(desk_lines)
+    payload["desk"] = desk_payload
     lines.append(f"数据目录 {engines.data_dir()}")
     if missing:
         lines.append("")

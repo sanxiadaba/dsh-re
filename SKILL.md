@@ -38,9 +38,10 @@ re setup --ghidra    # 反编译（自动带 JDK）
 | 你手上是 | 下一步 |
 |---|---|
 | 固件（.hex/.srec/.bin） | `re hex` 看段 → `re fw` 看向量表/入口 → `re funcs` → `re dis --at` → `re decompile --at`；要确认芯片里是不是这一版就 `re chip --compare` |
-| PE / ELF / DLL | `re pe` / `re elf` → `re strings` → `re funcs` → `re xref --at` → `re decompile --at` |
+| PE / ELF / DLL | `re pe` / `re elf` → `re res` 看资源（负载常藏在 RCDATA）→ `re strings` → `re funcs` → `re xref --at` → `re decompile --at` |
+| 说不清的 blob（固件/密文/未知容器） | `re blob` 先量熵/分组/magic/解压命中，再决定往固件或解密方向走 |
 | 安装包、asar、zip、APK、MSI、CAB | `re unpack` 摊开；APK 先 `re apk` 看包名/框架/壳/SDK 线索，再回到第 1 步 |
-| 要改二进制 / 重签 APK | `re patch --plan`（计划文件：改字节、加节、装 5 字节跳板）→ 打完 `re dis` 复核；APK 用 `re repack` 替换文件后 `--sign` 重签 |
+| 要改二进制 / 重签 APK | `re patch --plan`（改字节、加节、跳板、**add_import / entry_stub**）→ 打完自检；注入场景直接 `re inject --smoke`；APK 用 `re repack` 替换文件后 `--sign` 重签 |
 | 不确定"改了有没有用" | 先 `re gate 文件`：判定是客户端可改还是服务端权威，再决定要不要动手 |
 | 两个版本 | `re diff A B`，先看字节差异段，再看导入/节差异 |
 | 一堆报文 / 内存 / 进程 | `re proto`（离线分帧看字段）、`re mem`（进程/模块/内存 dump，Windows） |
@@ -70,6 +71,11 @@ frida 16.7.19 与 server 必须同版本；不认全局代理的 app 需要透�
 | `re id 文件` | 第一个命令，永远先跑它 |
 | `re strings 文件` | 找 URL、路径、密钥、格式串；`-k url` / `-c 关键词` / `-l 20` |
 | `re pe 文件` / `re elf 文件` | 节区、导入导出、资源、加固 |
+| `re res 文件 [--extract RCDATA] [--name N] [--out x] [--carve]` | PE 资源清单/抽取；`--carve` 找资源里藏的 PE（"真正的程序在资源里"） |
+| `re lv 文件 [--extract 目录] [--vi 名字] [--code]` | LabVIEW 产物：LLB 容器/块表、LVzp 解包、VI 的 VICD 机器码（exe 自动找 RSRC 资源） |
+| `re blob 文件 [--chunks N]` | 未知 blob：熵剖面、分组大小、ECB 重复、magic、解压命中与中文下一步 |
+| `re inject 文件 --dll X.dll --func Y [--out z] [--smoke 3]` | 给 PE 注入 DLL（导入描述符 + 入口桩），自检不过不落盘 |
+| `re win [--all] [--pid N] [--watch 秒] [--state]` | 运行时窗口：隐藏窗/进程归属/卡死/幽灵窗（硬依赖 desk.exe） |
 | `re hex 文件 [--to bin --out x]` | HEX/S-record 段表、校验、转 BIN |
 | `re fw 文件 [--vectors]` | Cortex-M：SP、Reset、异常、中断表、向量目标 |
 | `re fwmap 文件 [-o 目录]` | 一次产出全量反汇编、函数地图、外设引用（固件结构分析） |
@@ -82,7 +88,7 @@ frida 16.7.19 与 server 必须同版本；不认全局代理的 app 需要透�
 | `re unpack 文件 [-o 目录]` | 剥包：zip/apk/jar/asar/tar/gz/xz/zst/cab/msi/pyinstaller、**UPX 壳的 PE** |
 | `re apk 文件` | APK 结构：包名/版本/权限/框架(Flutter/RN/Unity)/加固特征/原生库/SDK 线索 |
 | `re apk 文件 --java/--smali` | jadx 反编译 / apktool 解包 |
-| `re patch --plan p.json [--dry-run]` | 按计划改字节、加节、装 5 字节跳板；写完自检并逐条回报改了哪里 |
+| `re patch --plan p.json [--dry-run]` | 按计划改字节、加节、装跳板、`add_import`/`entry_stub` 注入；写完自检并逐条回报改了哪里 |
 | `re repack in.apk -o out.apk --sign …` | 重打包：替换条目、4 字节对齐、重签（v1/v2/v3）、校验；`--gen-key` 现场生成密钥 |
 | `re gate 文件 [--probe URL]` | 判定"客户端可改 / 疑似服务端权威 / 证据不足"，给信号与下一步 |
 | `re chip` | J-Link + SWD：`--info` 探测、`--dump` 读回、`--compare` 与固件比对、`--flash --yes` 烧写 |

@@ -178,3 +178,55 @@ re gate 目标.apk --probe https://example.com/api/health   # 看接口是不是
 - 判「疑似服务端权威」→ 改客户端只能改显示；先找服务端下发的那条链路，或同内容的另一条接口。
 - 判「证据不足」→ 补抓包/运行时日志/调用栈，别硬改。
 
+
+
+## 12. LabVIEW 打包的工业软件（LLB / VI / 资源里的 30 MB）
+
+症状：exe 只有几 MB 的代码段，`.rsrc` 却几十 MB，熵接近 8；`re strings` 几乎没东西。
+
+```bash
+re res big.exe                      # 看资源占比，最大的那个 RCDATA 就是负载
+re res big.exe --extract RCDATA --name 2 --out app.llb
+re lv app.llb --extract vi_tree     # 解出 2000+ 个 VI/ctl
+re lv vi_tree/Main.vi               # 单 VI 块表 + VICD 代码大小
+re lv vi_tree/Main.vi --code --out main.bin
+re dis main.bin --base 0 --arch x86 --bits 32 -n 40
+```
+
+判断"负载在资源里"的硬信号：`re res` 里最大一项 ≥ 文件一半，且 `head` 以 `RSRC\r\n` 开头。
+VI 里的字符串（注册、提示、SQL、路径）用 `re strings vi_tree/` 批量捞，比反汇编快得多。
+
+## 13. 给 PE 注入一个"先跑"的 DLL
+
+```bash
+re inject app.exe --dll Gate.dll --func GateEntry --dry-run   # 先算
+re inject app.exe --dll Gate.dll --func GateEntry --smoke 3   # 真打 + 真跑
+re pe app.exe                                                  # 复核导入与入口
+```
+
+自检会拦住三类事故：落盘字节不够（"不是有效的 Win32 应用程序"）、
+IAT 用了 RVA（启动即 0xC0000005）、导入链断裂。
+DLL 的 `DllMain` 会被加载器调用，入口桩还会再调一次导出函数——把门禁逻辑放在导出函数里，
+DllMain 只做最小初始化，避免 loader lock 里做重活。
+
+## 14. 点了 X 但进程不退 / 任务栏留个点不动的图标
+
+先分清"进程还在"还是"进程没了但窗口幽灵还在"：
+
+```bash
+re win --all --title RealTest        # 有没有隐藏窗、有没有 hung
+re win --state --pid <pid>           # responding / threads / windows_hung
+re win --watch 5 --pid <pid>         # 看它是什么时候开始不响应的
+```
+
+三种常见成因与判据：
+
+* **窗口被隐藏**（不是销毁）：`--all` 能看到 `visible:false` 的同一个 hwnd；进程还在，
+  任务栏按钮点了没反应。
+* **模态 VI 卡住**（LabVIEW 特有）：关掉它弹出的面板会让持有它的 VI 永远等下去；
+  正确做法是 **隐藏面板** 而不是 `WM_CLOSE`，或干脆不让它出现。
+* **DWM 幽灵窗**：`class=Ghost`、`pid` 是 dwm.exe；进程已死/已挂，窗口由 DWM 代管。
+
+排查时要记住：**任何同步窗口 API 都会在目标挂死时把你自己一起卡死**。
+用非阻塞调用（`IsWindow/IsWindowVisible/IsHungAppWindow/ShowWindowAsync`），
+或者干脆交给 desk 的 `state/watch`。

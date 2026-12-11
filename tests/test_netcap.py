@@ -4,6 +4,7 @@
 """
 
 import argparse
+import importlib.util
 import json
 import socket
 import sys
@@ -161,6 +162,10 @@ class NetcapTests(unittest.TestCase):
         self.assertEqual(parser.parse_args(["net"]).func(parser.parse_args(["net"])), 2)
 
     def test_corrupt_flow_file_is_reported_not_raised(self):
+        # 没有 mitmproxy 时 _read 会先报“缺少 mitmproxy”，解析失败分支根本走不到，
+        # 这条用例只在装了 mitmproxy 的机器上有意义。
+        if importlib.util.find_spec("mitmproxy") is None:
+            self.skipTest("没装 mitmproxy，无法进入 flow 解析失败分支")
         with self.assertRaises(ReError) as ctx:
             netcap.flows(self.root)
         self.assertIn(ctx.exception.code, (1, 3))
