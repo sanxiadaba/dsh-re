@@ -1163,9 +1163,13 @@ def cmd_blob(args):
     result = blob.triage(data, path=path)
     profile = result["entropy"]
     probe = result["block_cipher"]
+    label = profile.get("verdict", "")
+    # 整体熵很高、又测出定长分组时，别只说 mixed：那是密文的典型组合
+    if probe.get("block_size") and profile.get("overall", 0) >= 7.5:
+        label = "encrypted（定长分组）"
     lines = [
         f"文件     {path}  {human_size(len(data))}",
-        f"熵       {profile['overall']:.2f}  {profile.get('verdict', '')}",
+        f"熵       {profile['overall']:.2f}  {label}",
     ]
     if probe.get("block_size"):
         lines.append(f"分组     疑似 {probe['block_size']} 字节定长分组"
