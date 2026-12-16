@@ -265,5 +265,85 @@ class JdkGateTests(unittest.TestCase):
         self._check(25, 0)
 
 
+class HonestFieldsTests(unittest.TestCase):
+    """partial / 空结果 / 名字来源 / 反编译失败清单的诚实字段。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.blob = self.dir / "blob.bin"
+        self.blob.write_bytes(bare_blob())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_xref_zero_hit_has_note_and_hint(self):
+        with mock.patch.object(cli.disasm, "xrefs", return_value=[]):
+            code, out_text, err = run("xref", self.blob, "--at", "0x1000", "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out_text)
+        self.assertEqual(payload["note"], "这不证明没有引用（静态覆盖有限）")
+        with mock.patch.object(cli.disasm, "xrefs", return_value=[]):
+            code, out_text, err = run("xref", self.blob, "--at", "0x1000")
+        self.assertEqual(code, 0, err)
+        self.assertIn("这不证明没有引用", out_text)
+
+    def test_xref_nonzero_has_no_note(self):
+        rows = [{"from": 0x1, "type": "call", "opcode": "call"}]
+        with mock.patch.object(cli.disasm, "xrefs", return_value=rows):
+            code, out_text, err = run("xref", self.blob, "--at", "0x1000", "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out_text)
+        self.assertNotIn("note", payload)
+        self.assertEqual(payload["xrefs"], rows)
+
+    def test_funcs_truncation_marks_partial(self):
+        rows = [{"name": "fcn.00401000", "offset": 0x401000, "size": 16, "nbbs": 1}]
+        with mock.patch.object(cli.disasm, "functions", return_value=(rows, 5)):
+            code, out_text, err = run("funcs", self.blob, "-l", "1", "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out_text)
+        self.assertEqual(payload["status"], "partial")
+        self.assertIn("-l", payload["partial_reason"])
+        self.assertEqual(payload["functions"][0]["name_source"], "推断")
+
+    def test_name_source_vocabulary(self):
+        self.assertEqual(cli._name_source("main"), "确认")
+        self.assertEqual(cli._name_source("fcn.00401000"), "推断")
+        self.assertEqual(cli._name_source(None), "待验证")
+        self.assertEqual(cli._name_source("FUN_00401000", "ghidra"), "推断")
+
+    def test_decompile_all_marker_parser(self):
+        stat = decompile._parse_all_marker(
+            "log\nRE_DONE 1/2\nRE_FAIL 00401000 bad opcode\nRE_FAIL 00401020 timeout\n")
+        self.assertEqual(stat, {"ok": 1, "total": 2, "failures": [
+            {"addr": "00401000", "reason": "bad opcode"},
+            {"addr": "00401020", "reason": "timeout"},
+        ]})
+        # Ghidra 的 println 会给输出追加 " (GhidraScript)"，解析器必须容忍
+        stat = decompile._parse_all_marker(
+            "RE_DONE 1/2 (GhidraScript)\nRE_FAIL 00401000 bad opcode (GhidraScript)\n")
+        self.assertEqual(stat, {"ok": 1, "total": 2,
+                                "failures": [{"addr": "00401000", "reason": "bad opcode"}]})
+        with self.assertRaises(ReError):
+            decompile._parse_all_marker("no marker here")
+
+    def test_decompile_all_cli_json_and_text(self):
+        stat = {"ok": 1, "total": 2, "failures": [{"addr": "00401000", "reason": "x"}]}
+        out_file = self.dir / "all.c"
+        with mock.patch.object(cli.decompile, "decompile_all", return_value=stat):
+            code, out_text, err = run("decompile-all", self.blob, "-o", out_file, "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out_text)
+        self.assertEqual(payload["ok"], 1)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["failures"], stat["failures"])
+        self.assertEqual(payload["stat"], "1/2")
+        with mock.patch.object(cli.decompile, "decompile_all", return_value=stat):
+            code, out_text, err = run("decompile-all", self.blob, "-o", out_file)
+        self.assertEqual(code, 0, err)
+        self.assertIn("失败     1 个，详见 --json", out_text)
+
+
 if __name__ == "__main__":
     unittest.main()

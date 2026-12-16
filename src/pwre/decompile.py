@@ -6,6 +6,7 @@
 """
 
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -99,7 +100,7 @@ def _vector_seeds(path: Path, base: int | None) -> list[int]:
 
 
 def decompile_all(path: Path, out_file: Path, base: int | None = None,
-                  timeout: int = 900) -> str:
+                  timeout: int = 900) -> dict:
     """一次性把目标里所有函数反编译到 out_file（导入+分析只做一遍）。"""
     exe = engines.require("ghidra")
     java = engines.require("java")
@@ -130,16 +131,44 @@ def decompile_all(path: Path, out_file: Path, base: int | None = None,
         ] + loader
         result = engines.run(command, timeout=timeout, env=env)
         text = (result.stdout or "") + "\n" + (result.stderr or "")
-        marker = "RE_DONE "
-        if marker not in text:
-            tail = "\n".join(text.strip().splitlines()[-8:])
-            raise ReError("Ghidra 批量反编译没给出结果", hint=tail[:400])
+        stat = _parse_all_marker(text)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(staged_out, out_file)
-        return text.split(marker, 1)[1].splitlines()[0].strip()
+        return stat
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(project_root, ignore_errors=True)
+
+
+def _parse_all_marker(text: str) -> dict:
+    """解析 DumpAll.java 的 RE_DONE / RE_FAIL 行。
+
+    RE_DONE 仍是第一行 ok/total（向后兼容旧脚本），RE_FAIL 逐条跟上，
+    每条是 `RE_FAIL <addr> <reason>`。缺 RE_DONE 视为脚本没跑出结果。
+    """
+    marker = "RE_DONE "
+    if marker not in text:
+        tail = "\n".join(text.strip().splitlines()[-8:])
+        raise ReError("Ghidra 批量反编译没给出结果", hint=tail[:400])
+    tail = text.split(marker, 1)[1].splitlines()
+    # Ghidra 的 println 会给每行追加 " (GhidraScript)"，解析前剥掉。
+    suffix = " (GhidraScript)"
+    first = tail[0].strip()
+    if first.endswith(suffix):
+        first = first[: -len(suffix)]
+    matched = re.match(r"(\d+)/(\d+)", first)
+    if not matched:
+        raise ReError("Ghidra 批量反编译的计数行无法解析", hint=first[:200])
+    ok, total = int(matched.group(1)), int(matched.group(2))
+    failures = []
+    for line in tail[1:]:
+        stripped = line.strip()
+        if stripped.endswith(suffix):
+            stripped = stripped[: -len(suffix)]
+        if stripped.startswith("RE_FAIL "):
+            _, addr, reason = stripped.split(" ", 2)
+            failures.append({"addr": addr, "reason": reason[:200]})
+    return {"ok": ok, "total": total, "failures": failures}
 
 
 def decompile(path: Path, at: int | None, sym: str | None, base: int | None,

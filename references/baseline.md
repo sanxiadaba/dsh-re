@@ -53,7 +53,7 @@
 4. **补丁只走计划文件**：所有改动写 JSON 计划（可 diff、可重放）；执行后必须 `自检 通过`；改副本不改原件。
 5. **重签必须验**：`re repack --sign` 后必须 `校验=通过`。
 6. **输出**：默认紧凑文本（十几行）；`--json` 全量；地址十六进制带前缀，偏移是文件内偏移。
-7. **错误与退出码**：`ReError(message, hint, code)`；0 成功 / 1 一般错误 / 2 用法或输入错误 / 3 依赖缺失（`references/commands.md:12`）。
+7. **错误与退出码**：`ReError(message, hint, code)`；0 成功 / 1 一般错误 / 2 用法或输入错误 / 3 依赖缺失或工具内部错误（引擎/JDK/模块未装给安装命令，未预期异常用 `RE_DEBUG=1` 看堆栈；与 `references/commands.md:13` 同一口径）。
 8. **路径安全**：unpack/repack 防路径逃逸；2 GiB 炸弹上限。
 9. **外部进程**：统一走 `engines.run()`（超时 + 杀进程树），不要裸 `subprocess.run`。
 10. **平台**：Windows 一等公民；`mem`/`chip`/CAB/MSI/build-tools 是 Windows-only，别在别的平台假装支持。

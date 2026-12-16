@@ -230,3 +230,48 @@ re win --watch 5 --pid <pid>         # 看它是什么时候开始不响应的
 排查时要记住：**任何同步窗口 API 都会在目标挂死时把你自己一起卡死**。
 用非阻塞调用（`IsWindow/IsWindowVisible/IsHungAppWindow/ShowWindowAsync`），
 或者干脆交给 desk 的 `state/watch`。
+
+## 15. 字符串是谁在用（string-xref）
+
+```powershell
+re strings app.exe -c "License"          # 拿文件内偏移，换算出 VA
+re xref app.exe --at <VA>                # 谁引用；0 命中≠没有引用
+```
+Go/C++/ObjC 的字面量常在代码里拼接，`re strings` 未必捞到完整串，转 #19。
+
+## 16. 这个调用点传了什么参数（callargs）
+
+```powershell
+re funcs app.exe --deep | Select-String 目标
+re decompile app.exe --at <函数入口>      # C 签名与实参就在伪代码里
+re dis app.exe --at <call 地址> -n 12     # 调用点寄存器/栈传参
+```
+
+## 17. 在反编译结果里搜（search-ins）
+
+```powershell
+re decompile-all app.exe -o all.c         # 一次导入拿全部函数（现成缓存）
+Select-String all.c -Pattern 'strcmp|license|check'
+re xref app.exe --at <命中函数入口>
+```
+反复看同一文件多个函数 → 一律 `re decompile-all -o all.c` 一次再 grep；不做按 (sha256,addr) 的结果缓存。
+
+## 18. 批量分析并留痕（批量 + --case）
+
+```powershell
+re case init sample.exe --dir .dsh-work/cases
+foreach ($f in Get-ChildItem *.exe) {
+  re --case .dsh-work/cases/<case> id $f
+  re --case .dsh-work/cases/<case> strings $f -k url
+}
+re case report --dir .dsh-work/cases/<case>   # 「未闭环」栏列出非「确认」项
+```
+判定后必须用 `re dis`/`re decompile`/`re chip --compare` 复核才升为「确认」；静态判定与推断留在「未闭环」。
+
+## 19. Go/C++/ObjC 的字符串覆盖边界
+
+```powershell
+re strings app.exe -l 200                     # 默认 ASCII/UTF-16/GBK，拼接串可能不出现
+re decompile-all app.exe -o all.c              # 交给 Ghidra，常量在 C 里更全
+Select-String all.c -Pattern 'http|key|token'
+```

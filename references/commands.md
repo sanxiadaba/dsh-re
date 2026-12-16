@@ -10,7 +10,9 @@
 | `--case DIR` | 把命令、耗时、退出码记进证据目录（`re case init` 建的） |
 | `--version` | 版本 |
 
-退出码：`0` 成功；`1` 有结果但有问题（校验错、缺引擎、比对不一致等，原因已写进输出）；`2` 参数不对；`3` 工具内部错误。
+退出码：`0` 成功；`1` 一般错误（输入可处理但结果有问题，如校验/比对不一致，原因写进输出）；`2` 用法或输入错误（参数不对、文件类型不符）；`3` 依赖缺失或工具内部错误（引擎/JDK/模块未装给安装命令；未预期异常用 `RE_DEBUG=1` 看堆栈）。
+
+静态分析覆盖有边界：`re xref` 0 命中、`re decompile-all` 失败清单、`re funcs`/`re strings` 的条数上限只反映本次引擎实际覆盖，不等于"没有引用 / 全部函数 / 全部字符串"；文本只给结论与计数，例外与全量进 `--json`。
 
 ## re id
 
@@ -356,6 +358,7 @@ re case list [--dir DIR]
 `log/commands.jsonl`、`artifacts/`。
 `init` 只建目录与 meta，`report` 才渲染 `report.md`（样本信息/工具版本/命令时间线/findings/未闭环）。
 任何命令加 `--case DIR` 会把命令、耗时、退出码追加进 `log/commands.jsonl`（失败命令的退出码也记）。
+findings 只有经过实际验证（`re dis`/`re decompile` 复核、`re chip --compare` 等）才可升为「确认」；静态判定与推断留在 report 的「未闭环」栏。
 
 
 ## re res（PE 资源）

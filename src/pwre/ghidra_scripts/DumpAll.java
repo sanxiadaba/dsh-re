@@ -11,6 +11,7 @@ import ghidra.program.model.listing.FunctionManager;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
 
 public class DumpAll extends GhidraScript {
@@ -26,6 +27,7 @@ public class DumpAll extends GhidraScript {
         decompiler.openProgram(currentProgram);
         FunctionManager manager = currentProgram.getFunctionManager();
         int total = 0, ok = 0;
+        List<String[]> failures = new ArrayList<String[]>();
         try (PrintWriter out = new PrintWriter(args[0], "UTF-8")) {
             out.println("// seeded functions before analysis: " + created);
             for (Function function : manager.getFunctions(true)) {
@@ -38,12 +40,28 @@ public class DumpAll extends GhidraScript {
                     out.println(results.getDecompiledFunction().getC());
                     ok++;
                 } else {
-                    out.println("/* decompile failed */");
+                    String reason = "no result (timeout or error)";
+                    if (results != null) {
+                        String m = results.getErrorMessage();
+                        if (m != null && !m.isEmpty()) {
+                            reason = m;
+                        }
+                    }
+                    reason = reason.replace('\r', ' ').replace('\n', ' ').trim();
+                    if (reason.length() > 200) {
+                        reason = reason.substring(0, 200);
+                    }
+                    out.println("/* decompile failed: " + reason + " */");
+                    failures.add(new String[]{
+                            function.getEntryPoint().toString(), reason});
                 }
                 out.println();
             }
         }
         println("RE_DONE " + ok + "/" + total);
+        for (String[] failure : failures) {
+            println("RE_FAIL " + failure[0] + " " + failure[1]);
+        }
     }
 
     private int seedFunctions(String seedFile) {

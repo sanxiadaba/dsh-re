@@ -595,6 +595,16 @@ def cmd_dis(args):
     return 0
 
 
+def _name_source(name, engine="rizin") -> str:
+    """按名字前缀判断来源，只用 case.py 的三档词表（确认/推断/待验证）。"""
+    if not name:
+        return "待验证"
+    text = str(name)
+    auto = ("fcn.", "loc.", "0x", "unk", "sub_") if engine == "rizin" \
+        else ("FUN_", "LAB_", "DAT_", "thunk_", "switchD_")
+    return "推断" if text.startswith(auto) else "确认"
+
+
 def cmd_funcs(args):
     path = Path(args.path)
     rows, total = disasm.functions(path, limit=10_000, arch=args.arch, bits=args.bits, deep=args.deep, force=args.force, base=getattr(args, "base", None), timeout=getattr(args, "timeout", None))
@@ -607,7 +617,14 @@ def cmd_funcs(args):
             f"  {row.get('offset', 0):#010x}  {row.get('size', 0):>7,} 字节  "
             f"bb {row.get('nbbs', 0):<3} {name}"
         )
-    emit(args, lines, {"path": str(path), "total": total, "functions": rows})
+        row["name_source"] = _name_source(name, "rizin")
+    payload = {"path": str(path), "total": total, "functions": rows}
+    if total > len(rows):
+        payload["status"] = "partial"
+        payload["partial_reason"] = (
+            f"函数共 {total} 个，超过 -l 限制，仅显示前 {len(rows)} 个（调大 -l 或用 --json）"
+        )
+    emit(args, lines, payload)
     return 0
 
 
@@ -617,7 +634,11 @@ def cmd_xref(args):
     lines = [f"引用     0x{args.at:x} 的位置共 {len(rows)} 处"]
     for row in rows:
         lines.append(f"  {row.get('from', 0):#010x}  {row.get('type', ''):<8} {row.get('opcode', '')}")
-    emit(args, lines, {"path": str(path), "at": args.at, "xrefs": rows})
+    payload = {"path": str(path), "at": args.at, "xrefs": rows}
+    if not rows:
+        lines.append("这不证明没有引用（静态覆盖有限）")
+        payload["note"] = "这不证明没有引用（静态覆盖有限）"
+    emit(args, lines, payload)
     return 0
 
 
@@ -632,6 +653,7 @@ def cmd_decompile(args):
     path = Path(args.path)
     result = decompile.decompile(path, args.at, args.sym, args.base, timeout=args.timeout)
     lines = [f"函数     {result['name']} @ {result['entry']}", "", result["c"]]
+    result["name_source"] = "确认" if getattr(args, "sym", None) else _name_source(result.get("name"), "ghidra")
     emit(args, lines, {"path": str(path), **result})
     return 0
 
@@ -729,8 +751,12 @@ def cmd_decompile_all(args):
     if out.exists() and not args.force:
         raise ReError(f"目标已存在：{out}", hint="换个 -o，或加 --force 覆盖")
     stat = decompile.decompile_all(path, out, args.base, timeout=args.timeout)
-    lines = [f"输出     {out}", f"函数     {stat}（成功/总数）"]
-    emit(args, lines, {"path": str(path), "out": str(out), "stat": stat})
+    lines = [f"输出     {out}", f"函数     {stat['ok']}/{stat['total']}（成功/总数）"]
+    if stat["failures"]:
+        lines.append(f"失败     {len(stat['failures'])} 个，详见 --json")
+    payload = {"path": str(path), "out": str(out),
+               "stat": f"{stat['ok']}/{stat['total']}", **stat}
+    emit(args, lines, payload)
     return 0
 
 
